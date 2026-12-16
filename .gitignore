@@ -4,6 +4,16 @@ target/
 !**/src/main/**/target/
 !**/src/test/**/target/
 
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Runtime uploads and logs
+/uploads/
+/logs/
+*.log
+
 ### STS ###
 .apt_generated
 .classpath
