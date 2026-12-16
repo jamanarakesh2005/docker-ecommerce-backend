@@ -1,0 +1,711 @@
+name: Build and package ShopSphere
+
+on:
+  push:
+    branches:
+      - codex/package-final-zip
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout backend source
+        uses: actions/checkout@v4
+        with:
+          repository: jamanarakesh2005/docker-ecommerce-backend
+          ref: main
+          path: project/backend
+
+      - name: Checkout frontend source
+        uses: actions/checkout@v4
+        with:
+          repository: jamanarakesh2005/docker-ecommerce-frontend
+          ref: main
+          path: project/frontend
+
+      - name: Prepare safe configuration and working application
+        shell: bash
+        run: |
+          rm -rf project/backend/.git project/frontend/.git
+
+          cat > project/backend/src/main/resources/application.properties <<'EOF'
+          spring.application.name=ecommerce
+          spring.datasource.url=${DB_URL:jdbc:mysql://localhost:3306/ecommerce?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC}
+          spring.datasource.username=${DB_USERNAME:root}
+          spring.datasource.password=${DB_PASSWORD:}
+          spring.jpa.hibernate.ddl-auto=${JPA_DDL_AUTO:update}
+          spring.jpa.show-sql=${JPA_SHOW_SQL:false}
+          spring.jpa.properties.hibernate.format_sql=${HIBERNATE_FORMAT_SQL:false}
+          server.port=${SERVER_PORT:8081}
+          spring.web.resources.static-locations=file:${UPLOAD_DIR:uploads/}
+          spring.servlet.multipart.max-file-size=${MAX_FILE_SIZE:5MB}
+          spring.servlet.multipart.max-request-size=${MAX_REQUEST_SIZE:6MB}
+          app.jwt.secret=${JWT_SECRET:}
+          EOF
+
+          cat > project/backend/src/main/java/com/klu/ecommerce/security/JwtUtil.java <<'EOF'
+          package com.klu.ecommerce.security;
+
+          import io.jsonwebtoken.*;
+          import io.jsonwebtoken.security.Keys;
+          import org.springframework.beans.factory.annotation.Value;
+          import org.springframework.stereotype.Component;
+
+          import java.nio.charset.StandardCharsets;
+          import java.security.Key;
+          import java.util.Date;
+
+          @Component
+          public class JwtUtil {
+              private static final long EXPIRATION_TIME = 86_400_000L;
+              private final Key signingKey;
+
+              public JwtUtil(@Value("${app.jwt.secret:}") String secret) {
+                  if (secret == null || secret.getBytes(StandardCharsets.UTF_8).length < 32) {
+                      throw new IllegalStateException(
+                          "Set JWT_SECRET to a random value containing at least 32 characters."
+                      );
+                  }
+                  this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+              }
+
+              public String generateToken(String username) {
+                  return Jwts.builder()
+                          .setSubject(username)
+                          .setIssuedAt(new Date())
+                          .setExpiration(new Date(System.currentTimeMillis() + EXPIRATION_TIME))
+                          .signWith(signingKey, SignatureAlgorithm.HS256)
+                          .compact();
+              }
+
+              public String extractUsername(String token) {
+                  return Jwts.parserBuilder()
+                          .setSigningKey(signingKey)
+                          .build()
+                          .parseClaimsJws(token)
+                          .getBody()
+                          .getSubject();
+              }
+
+              public boolean validateToken(String token, String username) {
+                  try {
+                      return username != null
+                              && username.equals(extractUsername(token))
+                              && !isTokenExpired(token);
+                  } catch (JwtException | IllegalArgumentException exception) {
+                      return false;
+                  }
+              }
+
+              private boolean isTokenExpired(String token) {
+                  return Jwts.parserBuilder()
+                          .setSigningKey(signingKey)
+                          .build()
+                          .parseClaimsJws(token)
+                          .getBody()
+                          .getExpiration()
+                          .before(new Date());
+              }
+          }
+          EOF
+
+          cat > project/backend/.gitignore <<'EOF'
+          target/
+          .env
+          .env.*
+          !.env.example
+          uploads/
+          logs/
+          *.log
+          .idea/
+          .vscode/
+          EOF
+
+          mkdir -p project/backend/uploads
+          if [ -d project/backend/src/main/java/uploads ]; then
+            cp -n project/backend/src/main/java/uploads/* project/backend/uploads/ 2>/dev/null || true
+          fi
+
+          cat > project/frontend/src/services/api.js <<'EOF'
+          import axios from "axios";
+
+          const configuredBaseUrl = import.meta.env.VITE_API_BASE_URL;
+          export const API_BASE_URL = (
+            configuredBaseUrl === undefined
+              ? "http://localhost:8081"
+              : configuredBaseUrl
+          ).replace(/\/+$/, "");
+
+          export const api = axios.create({
+            baseURL: API_BASE_URL,
+            timeout: 15000,
+          });
+
+          api.interceptors.request.use((config) => {
+            const token = localStorage.getItem("token");
+            if (token) {
+              config.headers.Authorization = "Bearer " + token;
+            }
+            return config;
+          });
+
+          export const getProductImageUrl = (imagePath) => {
+            if (!imagePath) return "";
+            return API_BASE_URL + "/api/products/images/" + encodeURIComponent(imagePath);
+          };
+          EOF
+
+          cat > project/frontend/src/services/authService.js <<'EOF'
+          import { api } from "./api";
+
+          export const login = async (username, password) => {
+            const response = await api.post("/auth/login", { username, password });
+            localStorage.setItem("token", response.data);
+            return response.data;
+          };
+
+          export const signup = async (username, email, password) => {
+            return api.post("/auth/signup", { username, email, password });
+          };
+
+          export const logout = () => {
+            localStorage.removeItem("token");
+          };
+          EOF
+
+          cat > project/frontend/src/services/productService.js <<'EOF'
+          import { api, getProductImageUrl } from "./api";
+
+          export const getProducts = async (category = "") => {
+            const path = category
+              ? "/api/products/" + encodeURIComponent(category)
+              : "/api/products";
+            const response = await api.get(path);
+            return Array.isArray(response.data) ? response.data : [];
+          };
+
+          export { getProductImageUrl };
+          EOF
+
+          cat > project/frontend/src/context/CartContext.jsx <<'EOF'
+          import React, { createContext, useContext, useEffect, useState } from "react";
+
+          const CartContext = createContext(null);
+
+          const readStoredArray = (key) => {
+            try {
+              const value = JSON.parse(localStorage.getItem(key) || "[]");
+              return Array.isArray(value) ? value : [];
+            } catch {
+              return [];
+            }
+          };
+
+          export const CartProvider = ({ children }) => {
+            const [cartItems, setCartItems] = useState(() => readStoredArray("shopsphere_cart"));
+            const [paymentHistory, setPaymentHistory] = useState(() => readStoredArray("shopsphere_orders"));
+
+            useEffect(() => {
+              localStorage.setItem("shopsphere_cart", JSON.stringify(cartItems));
+            }, [cartItems]);
+
+            useEffect(() => {
+              localStorage.setItem("shopsphere_orders", JSON.stringify(paymentHistory));
+            }, [paymentHistory]);
+
+            const addToCart = (product) => {
+              setCartItems((current) => {
+                const existing = current.find((item) => item.id === product.id);
+                if (existing) {
+                  return current.map((item) =>
+                    item.id === product.id
+                      ? { ...item, quantity: (item.quantity || 1) + 1 }
+                      : item
+                  );
+                }
+                return [...current, { ...product, quantity: 1 }];
+              });
+            };
+
+            const removeFromCart = (productId) => {
+              setCartItems((current) => current.filter((item) => item.id !== productId));
+            };
+
+            const updateQuantity = (productId, quantity) => {
+              if (quantity <= 0) {
+                removeFromCart(productId);
+                return;
+              }
+              setCartItems((current) =>
+                current.map((item) =>
+                  item.id === productId ? { ...item, quantity } : item
+                )
+              );
+            };
+
+            const completePayment = () => {
+              if (cartItems.length === 0) return null;
+
+              const order = {
+                id: "DEMO-" + Date.now(),
+                date: new Date().toISOString(),
+                status: "DEMO_PLACED",
+                items: cartItems,
+                total: cartItems.reduce(
+                  (sum, item) => sum + Number(item.price || 0) * (item.quantity || 1),
+                  0
+                ),
+              };
+
+              setPaymentHistory((current) => [order, ...current]);
+              setCartItems([]);
+              return order;
+            };
+
+            return (
+              <CartContext.Provider
+                value={{
+                  cartItems,
+                  addToCart,
+                  removeFromCart,
+                  updateQuantity,
+                  paymentHistory,
+                  completePayment,
+                }}
+              >
+                {children}
+              </CartContext.Provider>
+            );
+          };
+
+          export const useCart = () => {
+            const context = useContext(CartContext);
+            if (!context) throw new Error("useCart must be used within CartProvider");
+            return context;
+          };
+          EOF
+
+          cat > project/frontend/src/components/ProductPage.jsx <<'EOF'
+          import React, { useEffect, useState } from "react";
+          import { getProducts, getProductImageUrl } from "../services/productService";
+          import { useCart } from "../context/CartContext";
+          import "./style.css";
+
+          const ProductPage = ({ category }) => {
+            const [products, setProducts] = useState([]);
+            const [loading, setLoading] = useState(true);
+            const [error, setError] = useState("");
+            const { addToCart } = useCart();
+
+            useEffect(() => {
+              let active = true;
+              const fetchProducts = async () => {
+                setLoading(true);
+                setError("");
+                try {
+                  const data = await getProducts(category || "");
+                  if (active) setProducts(data);
+                } catch {
+                  if (active) setError("Unable to load products. Check that the backend is running.");
+                } finally {
+                  if (active) setLoading(false);
+                }
+              };
+              fetchProducts();
+              return () => { active = false; };
+            }, [category]);
+
+            return (
+              <div className="product-container">
+                <h2>{category ? category.charAt(0).toUpperCase() + category.slice(1) : "All Products"}</h2>
+                {loading && <p>Loading products...</p>}
+                {error && <p role="alert">{error}</p>}
+                {!loading && !error && products.length === 0 && <p>No products available in this category.</p>}
+                <div className="product-grid">
+                  {products.map((product) => (
+                    <div key={product.id} className="product-card">
+                      {product.imagePath && (
+                        <img src={getProductImageUrl(product.imagePath)} alt={product.name} loading="lazy" />
+                      )}
+                      <h3>{product.name}</h3>
+                      <p>Price: ₹{Number(product.price || 0).toFixed(2)}</p>
+                      <button type="button" onClick={() => addToCart(product)}>
+                        Add to Cart
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          };
+
+          export default ProductPage;
+          EOF
+
+          cat > project/frontend/src/components/Cart.jsx <<'EOF'
+          import React from "react";
+          import { useCart } from "../context/CartContext";
+          import { getProductImageUrl } from "../services/productService";
+          import { useNavigate } from "react-router-dom";
+          import "./style.css";
+
+          const Cart = () => {
+            const { cartItems, removeFromCart, updateQuantity } = useCart();
+            const navigate = useNavigate();
+            const total = cartItems.reduce(
+              (sum, item) => sum + Number(item.price || 0) * (item.quantity || 1),
+              0
+            );
+
+            return (
+              <div className="cart-container">
+                <h2>Shopping Cart</h2>
+                {cartItems.length === 0 ? (
+                  <p>Your cart is empty.</p>
+                ) : (
+                  <>
+                    {cartItems.map((item) => (
+                      <div key={item.id} className="cart-item">
+                        {item.imagePath && (
+                          <img src={getProductImageUrl(item.imagePath)} alt={item.name} />
+                        )}
+                        <h4>{item.name}</h4>
+                        <p>₹{Number(item.price || 0).toFixed(2)} each</p>
+                        <div className="cart-quantity">
+                          <button type="button" onClick={() => updateQuantity(item.id, (item.quantity || 1) - 1)}>−</button>
+                          <span>{item.quantity || 1}</span>
+                          <button type="button" onClick={() => updateQuantity(item.id, (item.quantity || 1) + 1)}>+</button>
+                        </div>
+                        <p>Subtotal: ₹{(Number(item.price || 0) * (item.quantity || 1)).toFixed(2)}</p>
+                        <button type="button" onClick={() => removeFromCart(item.id)}>Remove</button>
+                      </div>
+                    ))}
+                    <h3>Order total: ₹{total.toFixed(2)}</h3>
+                    <button type="button" onClick={() => navigate("/payment")}>Proceed to Demo Checkout</button>
+                  </>
+                )}
+              </div>
+            );
+          };
+
+          export default Cart;
+          EOF
+
+          cat > project/frontend/src/components/Payment.jsx <<'EOF'
+          import React from "react";
+          import { useNavigate } from "react-router-dom";
+          import "./style.css";
+          import { useCart } from "../context/CartContext";
+
+          const Payment = () => {
+            const { cartItems, completePayment } = useCart();
+            const navigate = useNavigate();
+            const total = cartItems.reduce(
+              (sum, item) => sum + Number(item.price || 0) * (item.quantity || 1),
+              0
+            );
+
+            const handleDemoOrder = () => {
+              const order = completePayment();
+              if (order) navigate("/orders");
+            };
+
+            return (
+              <div className="payment-container">
+                <h2>Demo Checkout</h2>
+                <p>This is a project demonstration only. No real payment will be collected.</p>
+                {cartItems.length === 0 ? (
+                  <p>Your cart is empty.</p>
+                ) : (
+                  <>
+                    {cartItems.map((item) => (
+                      <div key={item.id}>
+                        <h4>{item.name}</h4>
+                        <p>{item.quantity || 1} × ₹{Number(item.price || 0).toFixed(2)}</p>
+                      </div>
+                    ))}
+                    <h3>Total: ₹{total.toFixed(2)}</h3>
+                    <button type="button" onClick={handleDemoOrder}>Place Demo Order</button>
+                  </>
+                )}
+              </div>
+            );
+          };
+
+          export default Payment;
+          EOF
+
+          cat > project/frontend/src/components/Orders.jsx <<'EOF'
+          import React from "react";
+          import { useCart } from "../context/CartContext";
+          import "./style.css";
+
+          const Orders = () => {
+            const { paymentHistory } = useCart();
+
+            return (
+              <div className="history-container">
+                <h2>Order History</h2>
+                {paymentHistory.length === 0 ? (
+                  <p>No demo orders yet.</p>
+                ) : (
+                  <ul>
+                    {paymentHistory.map((order) => (
+                      <li key={order.id}>
+                        <p><strong>Order:</strong> {order.id}</p>
+                        <p><strong>Placed:</strong> {new Date(order.date).toLocaleString()}</p>
+                        <p><strong>Status:</strong> {order.status}</p>
+                        <ul>
+                          {order.items.map((item) => (
+                            <li key={item.id}>
+                              {item.name} × {item.quantity || 1} — ₹
+                              {(Number(item.price || 0) * (item.quantity || 1)).toFixed(2)}
+                            </li>
+                          ))}
+                        </ul>
+                        <p><strong>Total:</strong> ₹{Number(order.total || 0).toFixed(2)}</p>
+                        <hr />
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            );
+          };
+
+          export default Orders;
+          EOF
+
+          cat > project/frontend/Dockerfile <<'EOF'
+          FROM node:20-alpine AS builder
+          WORKDIR /app
+          COPY package*.json ./
+          RUN npm ci
+          COPY . .
+          ARG VITE_API_BASE_URL=
+          ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+          RUN npm run build
+
+          FROM nginx:1.27-alpine
+          COPY nginx.conf /etc/nginx/conf.d/default.conf
+          COPY --from=builder /app/dist/ /usr/share/nginx/html/
+          EXPOSE 80
+          CMD ["nginx", "-g", "daemon off;"]
+          EOF
+
+          cat > project/frontend/nginx.conf <<'EOF'
+          server {
+            listen 80;
+            server_name _;
+            root /usr/share/nginx/html;
+            index index.html;
+
+            location /auth/ {
+              proxy_pass http://backend:8081;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+            }
+
+            location /api/ {
+              proxy_pass http://backend:8081;
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+            }
+
+            location / {
+              try_files $uri $uri/ /index.html;
+            }
+
+            location ~* \.(js|css|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|eot)$ {
+              expires 7d;
+              add_header Cache-Control "public";
+              try_files $uri =404;
+            }
+          }
+          EOF
+
+          cat > project/frontend/.dockerignore <<'EOF'
+          node_modules
+          dist
+          .git
+          .env
+          .env.*
+          !.env.example
+          *.log
+          EOF
+
+          cat > project/frontend/.env.example <<'EOF'
+          # Local Vite development: backend is expected at localhost:8081.
+          VITE_API_BASE_URL=http://localhost:8081
+          EOF
+
+          cat > project/.env.example <<'EOF'
+          # Copy this file to .env and replace every CHANGE_ME value.
+          MYSQL_DATABASE=ecommerce
+          MYSQL_USER=shopsphere_user
+          MYSQL_PASSWORD=CHANGE_ME_DB_PASSWORD
+          MYSQL_ROOT_PASSWORD=CHANGE_ME_ROOT_PASSWORD
+          JWT_SECRET=CHANGE_ME_TO_A_RANDOM_SECRET_WITH_AT_LEAST_32_CHARACTERS
+          EOF
+
+          cat > project/docker-compose.yml <<'EOF'
+          services:
+            db:
+              image: mysql:8.4
+              restart: unless-stopped
+              environment:
+                MYSQL_DATABASE: ${MYSQL_DATABASE:-ecommerce}
+                MYSQL_USER: ${MYSQL_USER:-shopsphere_user}
+                MYSQL_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in project/.env}
+                MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?Set MYSQL_ROOT_PASSWORD in project/.env}
+              volumes:
+                - mysql_data:/var/lib/mysql
+              healthcheck:
+                test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+                interval: 10s
+                timeout: 5s
+                retries: 10
+
+            backend:
+              build:
+                context: ./backend
+                dockerfile: Dockerfile
+              restart: unless-stopped
+              environment:
+                DB_URL: jdbc:mysql://db:3306/${MYSQL_DATABASE:-ecommerce}?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+                DB_USERNAME: ${MYSQL_USER:-shopsphere_user}
+                DB_PASSWORD: ${MYSQL_PASSWORD:?Set MYSQL_PASSWORD in project/.env}
+                JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in project/.env}
+                SERVER_PORT: 8081
+                UPLOAD_DIR: uploads/
+              depends_on:
+                db:
+                  condition: service_healthy
+              volumes:
+                - product_uploads:/app/uploads
+              expose:
+                - "8081"
+
+            frontend:
+              build:
+                context: ./frontend
+                dockerfile: Dockerfile
+                args:
+                  VITE_API_BASE_URL: ""
+              restart: unless-stopped
+              depends_on:
+                - backend
+              ports:
+                - "8080:80"
+
+          volumes:
+            mysql_data:
+            product_uploads:
+          EOF
+
+          cat > project/README.md <<'EOF'
+          # ShopSphere — Full-Stack E-Commerce Project
+
+          This ZIP combines the existing React/Vite frontend and Spring Boot backend into one runnable workspace. The source has been prepared with environment-based configuration, a Docker Compose setup, same-origin API proxying, and a browser-persistent demo cart/order flow.
+
+          ## Technology
+          - Frontend: React 18, Vite, React Router, Axios
+          - Backend: Java 21, Spring Boot 3.4.3, Spring Data JPA, Spring Security
+          - Database: MySQL 8.4
+          - Packaging: Docker, Docker Compose, Nginx
+
+          ## Quick start with Docker Desktop (Windows)
+          1. Extract the ZIP.
+          2. Open PowerShell in the extracted project folder.
+          3. Copy the environment template with: Copy-Item .env.example .env
+          4. Edit .env and set unique database passwords and a random JWT secret (at least 32 characters).
+          5. Start the application with: docker compose up --build
+          6. Open http://localhost:8080.
+
+          Stop it with Ctrl+C, or run docker compose down. To also delete the local database volume, run docker compose down -v (this permanently deletes local database data).
+
+          ## Run locally without Docker
+          Backend:
+          - Install JDK 21 and MySQL 8.
+          - Create a database named ecommerce.
+          - Set DB_URL, DB_USERNAME, DB_PASSWORD, and JWT_SECRET in the backend environment.
+          - From backend, run .\mvnw.cmd spring-boot:run.
+
+          Frontend:
+          - Install Node.js 20 or newer.
+          - Copy frontend/.env.example to frontend/.env.
+          - From frontend, run npm ci and then npm run dev.
+          - Open the local Vite URL shown in the terminal.
+
+          ## Current feature scope
+          - User signup and login endpoints backed by Spring Security password hashing and JWT generation.
+          - Product listing and category endpoints backed by MySQL.
+          - Product image upload and image serving endpoints in the backend.
+          - Product browsing in the React UI.
+          - Browser-persistent cart with quantity updates.
+          - Local demo order history and order totals.
+
+          ## Important limitations — not a production payment system
+          - The checkout in this project is explicitly a demo flow. It does not charge a card or integrate a real payment provider.
+          - Cart and demo order history are currently stored in the browser, not persisted as backend orders.
+          - The current backend contains authentication and product controllers; it does not yet provide full server-side cart, order, seller, inventory reservation, refund, or payment-webhook APIs.
+          - Before public deployment, implement and test a JWT request filter and role-based authorization for write endpoints, restrict CORS to the real frontend origin, validate and restrict uploaded files, add server-side order/payment handling, and add automated integration tests.
+          - Replace the development ddl-auto=update setting with managed database migrations before production use.
+
+          ## Security notes
+          - No real database password or JWT signing key is stored in this package.
+          - Copy .env.example to .env; do not commit .env.
+          - If any credentials from an older deployment were exposed in a public repository, rotate them with the database/cloud provider. Removing them from a ZIP does not revoke an exposed credential.
+
+          ## Useful folders
+          - frontend/ — React/Vite application
+          - backend/ — Spring Boot application
+          - docker-compose.yml — local multi-container setup
+          - .env.example — configuration template
+          EOF
+
+          cat > project/.gitignore <<'EOF'
+          .env
+          .env.*
+          !.env.example
+          **/node_modules/
+          **/dist/
+          **/target/
+          **/.idea/
+          **/.vscode/
+          *.log
+          EOF
+
+      - name: Build frontend
+        working-directory: project/frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build backend
+        working-directory: project/backend
+        run: |
+          chmod +x mvnw
+          ./mvnw -B -DskipTests package
+
+      - name: Create final ZIP
+        run: |
+          mkdir -p dist
+          zip -qr dist/ShopSphere_Final_Project.zip project \
+            -x "project/frontend/node_modules/*" \
+               "project/frontend/dist/*" \
+               "project/backend/target/*" \
+               "project/backend/.git/*" \
+               "project/frontend/.git/*"
+          unzip -t dist/ShopSphere_Final_Project.zip
+
+      - name: Upload final ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShopSphere-Final-Project
+          path: dist/ShopSphere_Final_Project.zip
+          if-no-files-found: error
+          retention-days: 3
