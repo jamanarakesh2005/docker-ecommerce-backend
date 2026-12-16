@@ -120,11 +120,13 @@ jobs:
           COPY mvnw .
           RUN chmod +x mvnw && ./mvnw -B -DskipTests dependency:go-offline
           COPY src ./src
+          COPY uploads ./uploads
           RUN ./mvnw -B -DskipTests clean package
 
           FROM eclipse-temurin:21-jre-alpine
           WORKDIR /app
           COPY --from=build /app/target/*.jar app.jar
+          COPY --from=build /app/uploads ./uploads
           RUN mkdir -p /app/uploads
           ENV SERVER_PORT=8081
           EXPOSE 8081
